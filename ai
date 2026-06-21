@@ -1,0 +1,1067 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="AI Route Manager"
+VERSION="1.0.0"
+CONFIG="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
+KEEP_BACKUPS="${KEEP_BACKUPS:-10}"
+AI_RULE_NAME="AI_ROUTE_MANAGER_GENERATED"
+
+AI_DOMAINS_JSON='[
+  "geosite:category-ai-!cn",
+  "domain:chatgpt.com",
+  "domain:openai.com",
+  "domain:oaistatic.com",
+  "domain:oaiusercontent.com",
+  "domain:auth0.openai.com",
+  "domain:platform.openai.com",
+  "domain:api.openai.com",
+  "keyword:chatgpt",
+  "keyword:openai",
+  "keyword:oaistatic",
+  "keyword:oaiusercontent",
+  "domain:claude.ai",
+  "domain:anthropic.com",
+  "keyword:claude",
+  "keyword:anthropic",
+  "domain:perplexity.ai",
+  "domain:poe.com",
+  "domain:gemini.google.com",
+  "domain:generativelanguage.googleapis.com",
+  "domain:aistudio.google.com",
+  "domain:copilot.microsoft.com",
+  "domain:githubcopilot.com",
+  "domain:cursor.com",
+  "domain:cursor.sh",
+  "domain:huggingface.co",
+  "domain:openrouter.ai",
+  "domain:x.ai",
+  "domain:grok.com",
+  "domain:midjourney.com",
+  "domain:manus.im",
+  "domain:meta.ai",
+  "domain:mistral.ai",
+  "domain:groq.com",
+  "domain:cerebras.ai",
+  "domain:cohere.com",
+  "domain:replicate.com",
+  "domain:runwayml.com",
+  "domain:fal.ai",
+  "domain:together.ai",
+  "keyword:perplexity",
+  "keyword:gemini",
+  "keyword:copilot",
+  "keyword:githubcopilot",
+  "keyword:cursor",
+  "keyword:huggingface",
+  "keyword:openrouter",
+  "keyword:grok",
+  "keyword:midjourney",
+  "keyword:manus",
+  "keyword:mistral",
+  "keyword:groq"
+]'
+
+C_RESET='\033[0m'
+C_RED='\033[31m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_CYAN='\033[36m'
+C_BOLD='\033[1m'
+
+cecho() { printf "%b%s%b\n" "$1" "$2" "$C_RESET"; }
+ok() { cecho "$C_GREEN" "$*"; }
+info() { cecho "$C_CYAN" "$*"; }
+warn() { cecho "$C_YELLOW" "$*"; }
+err() { cecho "$C_RED" "$*"; }
+
+pause() {
+  echo
+  read -rp "按回车返回菜单..." _ || true
+}
+
+need_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    err "错误：请使用 root 运行，例如：sudo ai"
+    exit 1
+  fi
+}
+
+need_config() {
+  if [ ! -f "$CONFIG" ]; then
+    err "错误：找不到配置文件：$CONFIG"
+    echo "如果你的配置文件不在默认路径，请这样运行："
+    echo "  sudo XRAY_CONFIG=/实际/config.json ai"
+    exit 1
+  fi
+}
+
+need_jq() {
+  if command -v jq >/dev/null 2>&1; then
+    return 0
+  fi
+
+  warn "未检测到 jq，正在尝试安装..."
+  if command -v apt >/dev/null 2>&1; then
+    apt update && apt install -y jq
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y jq
+  else
+    err "无法自动安装 jq，请先手动安装 jq。"
+    exit 1
+  fi
+}
+
+backup_config() {
+  local ts bak
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bak="${CONFIG}.bak.ai.${ts}"
+  cp -a "$CONFIG" "$bak"
+  ok "已备份：$bak"
+}
+
+cleanup_backups() {
+  ls -1t "${CONFIG}".bak.ai.* 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm -f || true
+}
+
+rollback_latest() {
+  local bak
+  bak="$(ls -1t "${CONFIG}".bak.ai.* 2>/dev/null | head -n1 || true)"
+  if [ -n "$bak" ]; then
+    cp -a "$bak" "$CONFIG"
+    warn "已回滚到：$bak"
+  else
+    warn "未找到可回滚备份。"
+  fi
+}
+
+xray_test() {
+  if ! command -v xray >/dev/null 2>&1; then
+    warn "未找到 xray 命令，跳过 xray run -test，仅检查 JSON。"
+    jq empty "$CONFIG"
+    return 0
+  fi
+
+  xray run -test -config "$CONFIG"
+}
+
+detect_service() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if systemctl list-units --type=service --all 2>/dev/null | grep -qE '^\s*xray\.service'; then
+    echo "xray"
+  elif systemctl list-units --type=service --all 2>/dev/null | grep -qE '^\s*x-ui\.service'; then
+    echo "x-ui"
+  elif systemctl list-unit-files 2>/dev/null | grep -qE '^xray\.service'; then
+    echo "xray"
+  elif systemctl list-unit-files 2>/dev/null | grep -qE '^x-ui\.service'; then
+    echo "x-ui"
+  fi
+}
+
+restart_service() {
+  local svc
+  svc="$(detect_service || true)"
+
+  if [ -z "$svc" ]; then
+    warn "没有检测到 xray.service 或 x-ui.service，请手动重启服务。"
+    return 0
+  fi
+
+  info "正在重启 ${svc}.service ..."
+  systemctl restart "$svc"
+  sleep 1
+
+  if systemctl is-active --quiet "$svc"; then
+    ok "${svc}.service 已启动。"
+  else
+    err "${svc}.service 启动失败。"
+    echo "查看日志：journalctl -u ${svc} -n 100 --no-pager"
+    exit 1
+  fi
+}
+
+commit_config() {
+  local tmp="$1"
+  jq empty "$tmp"
+  mv "$tmp" "$CONFIG"
+  chown root:root "$CONFIG" 2>/dev/null || true
+  chmod 644 "$CONFIG" 2>/dev/null || true
+
+  info "正在测试配置..."
+  if xray_test; then
+    ok "配置测试通过。"
+  else
+    warn "测试失败。尝试移除 geosite:category-ai-!cn 后再测试一次..."
+
+    local tmp2
+    tmp2="$(mktemp)"
+
+    jq '
+      .routing.rules = [
+        (.routing.rules // [])[] |
+        if ((.domain? // []) | index("geosite:category-ai-!cn")) then
+          .domain = [ (.domain // [])[] | select(. != "geosite:category-ai-!cn") ]
+        else
+          .
+        end
+      ]
+    ' "$CONFIG" > "$tmp2"
+
+    jq empty "$tmp2"
+    mv "$tmp2" "$CONFIG"
+
+    if xray_test; then
+      ok "配置测试通过。你的 geosite.dat 可能较旧，已自动去掉 geosite:category-ai-!cn。"
+    else
+      err "配置仍测试失败，开始回滚。"
+      rollback_latest
+      exit 1
+    fi
+  fi
+
+  restart_service
+  cleanup_backups
+}
+
+is_outbound_tag_exists() {
+  local tag="$1"
+  jq -e --arg tag "$tag" '.outbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null
+}
+
+first_outbound_tag() {
+  jq -r '.outbounds[0].tag // empty' "$CONFIG"
+}
+
+list_outbounds() {
+  jq -r '
+    (.outbounds // [])
+    | to_entries[]
+    | "\(.key + 1). tag=\(.value.tag // "no-tag")  protocol=\(.value.protocol // "unknown")"
+  ' "$CONFIG"
+}
+
+is_ai_rule_jq='
+  ((.domain? // []) | index("domain:chatgpt.com")) or
+  ((.domain? // []) | index("keyword:openai")) or
+  ((.domain? // []) | index("geosite:category-ai-!cn")) or
+  ((.attrs? // {})["aiRouteManager"] == true)
+'
+
+current_ai_tag() {
+  jq -r --argjson marker true "
+    [
+      .routing.rules[]?
+      | select($is_ai_rule_jq)
+      | .outboundTag
+    ][0] // empty
+  " "$CONFIG"
+}
+
+ensure_sniffing_jq() {
+  jq '
+    .inbounds = [
+      (.inbounds // [])[] |
+      if (.tag != "api") and ((["vless", "vmess", "trojan", "shadowsocks", "socks", "http"] | index(.protocol // "")) != null) then
+        .sniffing = {
+          "enabled": true,
+          "destOverride": [ "http", "tls", "quic" ],
+          "metadataOnly": false,
+          "routeOnly": true
+        }
+      else
+        .
+      end
+    ]
+  ' "$CONFIG"
+}
+
+apply_ai_rule_to_tag() {
+  local tag="$1"
+  local tmp
+  tmp="$(mktemp)"
+
+  jq --arg tag "$tag" --arg rule_name "$AI_RULE_NAME" --argjson ai_domains "$AI_DOMAINS_JSON" "
+    def is_ai_rule:
+      $is_ai_rule_jq;
+
+    .inbounds = [
+      (.inbounds // [])[] |
+      if (.tag != \"api\") and (([\"vless\", \"vmess\", \"trojan\", \"shadowsocks\", \"socks\", \"http\"] | index(.protocol // \"\")) != null) then
+        .sniffing = {
+          \"enabled\": true,
+          \"destOverride\": [ \"http\", \"tls\", \"quic\" ],
+          \"metadataOnly\": false,
+          \"routeOnly\": true
+        }
+      else
+        .
+      end
+    ]
+    | .routing = (.routing // {\"domainStrategy\":\"AsIs\",\"rules\":[]})
+    | .routing.domainStrategy = (.routing.domainStrategy // \"AsIs\")
+    | .routing.rules = [ (.routing.rules // [])[] | select(is_ai_rule | not) ]
+    | .routing.rules = (
+        [
+          {
+            \"type\": \"field\",
+            \"domain\": \$ai_domains,
+            \"network\": \"tcp,udp\",
+            \"outboundTag\": \$tag,
+            \"attrs\": {
+              \"aiRouteManager\": true,
+              \"name\": \$rule_name
+            }
+          }
+        ] + .routing.rules
+      )
+  " "$CONFIG" > "$tmp"
+
+  echo "$tmp"
+}
+
+insert_or_update_outbound() {
+  local tag="$1"
+  local outbound_json="$2"
+  local tmp
+  tmp="$(mktemp)"
+
+  jq --arg tag "$tag" --argjson new_ob "$outbound_json" '
+    def direct_ob:
+      {
+        "tag": "direct",
+        "protocol": "freedom",
+        "settings": {
+          "domainStrategy": "UseIPv4"
+        }
+      };
+
+    .outbounds = (.outbounds // [])
+    | .outbounds = [ .outbounds[] | select((.tag // "") != $tag) ]
+    | .outbounds = (
+        if (.outbounds | length) == 0 then
+          [ direct_ob, $new_ob ]
+        else
+          [ .outbounds[0], $new_ob ] + [ .outbounds[1:][]? ]
+        end
+      )
+  ' "$CONFIG" > "$tmp"
+
+  jq empty "$tmp"
+  mv "$tmp" "$CONFIG"
+}
+
+print_header() {
+  clear || true
+
+  printf "%b" "$C_BOLD$C_CYAN"
+  echo "============================================================"
+  echo "  $APP_NAME  v$VERSION"
+  echo "============================================================"
+  printf "%b" "$C_RESET"
+
+  echo "配置文件：$CONFIG"
+  echo "当前默认出口：$(first_outbound_tag || true)"
+
+  local tag
+  tag="$(current_ai_tag || true)"
+  if [ -n "$tag" ]; then
+    echo "当前 AI 出口：$tag"
+  else
+    echo "当前 AI 出口：未设置"
+  fi
+
+  echo
+}
+
+show_status() {
+  local interactive="${1:-false}"
+  print_header
+
+  echo "========== 出站列表 =========="
+  list_outbounds || true
+
+  echo
+  echo "========== AI 规则 =========="
+
+  local tag
+  tag="$(current_ai_tag || true)"
+  if [ -n "$tag" ]; then
+    ok "AI 分流已开启 -> $tag"
+    jq "
+      .routing.rules[]?
+      | select($is_ai_rule_jq)
+      | {
+          outboundTag,
+          network,
+          domainCount: ((.domain // []) | length)
+        }
+    " "$CONFIG"
+  else
+    warn "未发现 AI 分流规则。"
+  fi
+
+  echo
+  echo "========== Sniffing =========="
+  jq '.inbounds[]? | select(.tag != "api") | {tag, protocol, sniffing}' "$CONFIG"
+
+  [ "$interactive" = "true" ] && pause
+}
+
+menu_select_existing_outbound() {
+  print_header
+
+  echo "========== 选择已有出站作为 AI 出口 =========="
+  list_outbounds
+  echo
+
+  read -rp "请输入出站 tag：" tag
+
+  if [ -z "$tag" ]; then
+    warn "tag 不能为空。"
+    pause
+    return
+  fi
+
+  if ! is_outbound_tag_exists "$tag"; then
+    err "不存在这个出站 tag：$tag"
+    pause
+    return
+  fi
+
+  if [ "$tag" = "$(first_outbound_tag)" ]; then
+    warn "你选择的是第一个出站，也就是默认出口。"
+    warn "如果默认出口本来就是这个 tag，普通流量仍会走它，无法体现“只有 AI 走这个出口”。"
+    read -rp "仍然继续？[y/N]: " yn
+    case "$yn" in
+      y|Y|yes|YES) ;;
+      *) return ;;
+    esac
+  fi
+
+  backup_config
+  tmp="$(apply_ai_rule_to_tag "$tag")"
+  commit_config "$tmp"
+
+  ok "已设置 AI 出口：$tag"
+  pause
+}
+
+menu_add_ss() {
+  print_header
+
+  echo "========== 添加 / 更新 Shadowsocks AI 出口 =========="
+
+  read -rp "出站 tag，例如 AI-SS-US：" tag
+  read -rp "服务器地址/IP：" addr
+  read -rp "端口：" port
+  read -rp "加密方式，默认 aes-256-gcm：" method
+  method="${method:-aes-256-gcm}"
+  read -rsp "密码：" pass
+  echo
+
+  if [ -z "$tag" ] || [ -z "$addr" ] || [ -z "$port" ] || [ -z "$pass" ]; then
+    err "tag、地址、端口、密码不能为空。"
+    pause
+    return
+  fi
+
+  if ! echo "$port" | grep -qE '^[0-9]+$' || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    err "端口必须是 1-65535 的数字。"
+    pause
+    return
+  fi
+
+  outbound_json="$(jq -n \
+    --arg tag "$tag" \
+    --arg addr "$addr" \
+    --argjson port "$port" \
+    --arg method "$method" \
+    --arg pass "$pass" '
+    {
+      "tag": $tag,
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": $addr,
+            "port": $port,
+            "method": $method,
+            "password": $pass
+          }
+        ]
+      }
+    }
+  ')"
+
+  backup_config
+  insert_or_update_outbound "$tag" "$outbound_json"
+  tmp="$(apply_ai_rule_to_tag "$tag")"
+  commit_config "$tmp"
+
+  ok "已添加 / 更新 SS 出站，并设置 AI -> $tag"
+  pause
+}
+
+menu_add_vless_reality() {
+  print_header
+
+  echo "========== 添加 / 更新 VLESS Reality AI 出口 =========="
+
+  read -rp "出站 tag，例如 AI-VLESS-US：" tag
+  read -rp "服务器地址/IP：" addr
+  read -rp "端口：" port
+  read -rp "UUID：" uuid
+  read -rp "Flow，默认 xtls-rprx-vision；普通 VLESS 输入 none：" flow
+  flow="${flow:-xtls-rprx-vision}"
+  [ "$flow" = "none" ] && flow=""
+  read -rp "SNI / serverName：" sni
+  read -rp "PublicKey / pbk：" pbk
+  read -rp "ShortId / sid，可留空：" sid
+  read -rp "Fingerprint，默认 chrome：" fp
+  fp="${fp:-chrome}"
+  read -rp "SpiderX，默认 /：" spx
+  spx="${spx:-/}"
+
+  if [ -z "$tag" ] || [ -z "$addr" ] || [ -z "$port" ] || [ -z "$uuid" ] || [ -z "$sni" ] || [ -z "$pbk" ]; then
+    err "tag、地址、端口、UUID、SNI、PublicKey 不能为空。"
+    pause
+    return
+  fi
+
+  if ! echo "$port" | grep -qE '^[0-9]+$' || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    err "端口必须是 1-65535 的数字。"
+    pause
+    return
+  fi
+
+  outbound_json="$(jq -n \
+    --arg tag "$tag" \
+    --arg addr "$addr" \
+    --argjson port "$port" \
+    --arg uuid "$uuid" \
+    --arg flow "$flow" \
+    --arg sni "$sni" \
+    --arg pbk "$pbk" \
+    --arg sid "$sid" \
+    --arg fp "$fp" \
+    --arg spx "$spx" '
+    {
+      "tag": $tag,
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": $addr,
+            "port": $port,
+            "users": [
+              (
+                {
+                  "id": $uuid,
+                  "encryption": "none"
+                }
+                +
+                (
+                  if $flow == "" then
+                    {}
+                  else
+                    {
+                      "flow": $flow
+                    }
+                  end
+                )
+              )
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": $sni,
+          "fingerprint": $fp,
+          "publicKey": $pbk,
+          "shortId": $sid,
+          "spiderX": $spx
+        }
+      }
+    }
+  ')"
+
+  backup_config
+  insert_or_update_outbound "$tag" "$outbound_json"
+  tmp="$(apply_ai_rule_to_tag "$tag")"
+  commit_config "$tmp"
+
+  ok "已添加 / 更新 VLESS Reality 出站，并设置 AI -> $tag"
+  pause
+}
+
+menu_import_outbound_json() {
+  print_header
+
+  echo "========== 导入完整 outbound JSON =========="
+  echo "适合 hysteria2、tuic、socks、http、trojan 等你自己写好的 outbound。"
+  echo "请输入完整 JSON，输入单独一行 EOF 结束："
+  echo
+
+  tmpjson="$(mktemp)"
+
+  while IFS= read -r line; do
+    [ "$line" = "EOF" ] && break
+    echo "$line" >> "$tmpjson"
+  done
+
+  if ! jq empty "$tmpjson" >/dev/null 2>&1; then
+    err "JSON 格式错误。"
+    rm -f "$tmpjson"
+    pause
+    return
+  fi
+
+  tag="$(jq -r '.tag // empty' "$tmpjson")"
+
+  if [ -z "$tag" ]; then
+    err "outbound JSON 必须包含 tag。"
+    rm -f "$tmpjson"
+    pause
+    return
+  fi
+
+  outbound_json="$(cat "$tmpjson")"
+  rm -f "$tmpjson"
+
+  backup_config
+  insert_or_update_outbound "$tag" "$outbound_json"
+  tmp="$(apply_ai_rule_to_tag "$tag")"
+  commit_config "$tmp"
+
+  ok "已导入出站，并设置 AI -> $tag"
+  pause
+}
+
+disable_ai_rules() {
+  local tmp
+  tmp="$(mktemp)"
+
+  jq "
+    def is_ai_rule:
+      $is_ai_rule_jq;
+
+    .routing = (.routing // {\"domainStrategy\":\"AsIs\",\"rules\":[]})
+    | .routing.rules = [ (.routing.rules // [])[] | select(is_ai_rule | not) ]
+  " "$CONFIG" > "$tmp"
+
+  commit_config "$tmp"
+}
+
+menu_disable_ai() {
+  print_header
+
+  warn "此操作只删除 AI 分流规则，不删除任何出站。"
+  read -rp "确认关闭 AI 分流？[y/N]: " yn
+
+  case "$yn" in
+    y|Y|yes|YES) ;;
+    *) return ;;
+  esac
+
+  backup_config
+  disable_ai_rules
+
+  ok "已关闭 AI 分流。"
+  pause
+}
+
+menu_delete_outbound() {
+  print_header
+
+  echo "========== 删除出站 =========="
+  list_outbounds
+  echo
+
+  read -rp "请输入要删除的出站 tag：" tag
+
+  if [ -z "$tag" ]; then
+    warn "tag 不能为空。"
+    pause
+    return
+  fi
+
+  if [ "$tag" = "$(first_outbound_tag)" ]; then
+    err "拒绝删除第一个默认出站：$tag"
+    warn "为了避免所有未匹配流量无默认出口，请先手动调整默认出站顺序。"
+    pause
+    return
+  fi
+
+  read -rp "确认删除出站 $tag，并删除指向它的路由？[y/N]: " yn
+
+  case "$yn" in
+    y|Y|yes|YES) ;;
+    *) return ;;
+  esac
+
+  delete_outbound "$tag"
+
+  ok "已删除出站：$tag"
+  pause
+}
+
+delete_outbound() {
+  local tag="$1"
+  local tmp
+  tmp="$(mktemp)"
+
+  backup_config
+  jq --arg tag "$tag" '
+    .outbounds = [ (.outbounds // [])[] | select((.tag // "") != $tag) ]
+    | .routing = (.routing // {"domainStrategy":"AsIs","rules":[]})
+    | .routing.rules = [ (.routing.rules // [])[] | select((.outboundTag // "") != $tag) ]
+  ' "$CONFIG" > "$tmp"
+
+  commit_config "$tmp"
+}
+
+menu_custom_domains() {
+  while true; do
+    print_header
+
+    echo "========== AI 域名规则管理 =========="
+
+    local tag
+    tag="$(current_ai_tag || true)"
+
+    if [ -z "$tag" ]; then
+      warn "尚未设置 AI 出口，请先设置 AI 出口。"
+      pause
+      return
+    fi
+
+    echo "当前 AI 出口：$tag"
+    echo
+    echo "1. 查看当前 AI 域名列表"
+    echo "2. 添加自定义域名/关键词"
+    echo "3. 删除自定义域名/关键词"
+    echo "0. 返回主菜单"
+    echo
+
+    read -rp "请选择：" ch
+
+    case "$ch" in
+      1)
+        jq -r "
+          .routing.rules[]?
+          | select($is_ai_rule_jq)
+          | .domain[]?
+        " "$CONFIG" | nl -ba
+        pause
+        ;;
+
+      2)
+        echo "格式示例：domain:example.com / full:api.example.com / keyword:example"
+        read -rp "请输入要添加的规则：" item
+
+        if [ -z "$item" ]; then
+          warn "不能为空。"
+          pause
+          continue
+        fi
+
+        backup_config
+        tmp="$(mktemp)"
+
+        jq --arg item "$item" "
+          def is_ai_rule:
+            $is_ai_rule_jq;
+
+          .routing.rules = [
+            (.routing.rules // [])[] |
+            if is_ai_rule then
+              .domain = (((.domain // []) + [\$item]) | unique)
+            else
+              .
+            end
+          ]
+        " "$CONFIG" > "$tmp"
+
+        commit_config "$tmp"
+
+        ok "已添加：$item"
+        pause
+        ;;
+
+      3)
+        echo "当前列表："
+        jq -r "
+          .routing.rules[]?
+          | select($is_ai_rule_jq)
+          | .domain[]?
+        " "$CONFIG" | nl -ba
+
+        echo
+        read -rp "请输入要删除的完整规则，例如 domain:example.com：" item
+
+        if [ -z "$item" ]; then
+          warn "不能为空。"
+          pause
+          continue
+        fi
+
+        backup_config
+        tmp="$(mktemp)"
+
+        jq --arg item "$item" "
+          def is_ai_rule:
+            $is_ai_rule_jq;
+
+          .routing.rules = [
+            (.routing.rules // [])[] |
+            if is_ai_rule then
+              .domain = [ (.domain // [])[] | select(. != \$item) ]
+            else
+              .
+            end
+          ]
+        " "$CONFIG" > "$tmp"
+
+        commit_config "$tmp"
+
+        ok "已删除：$item"
+        pause
+        ;;
+
+      0)
+        return
+        ;;
+
+      *)
+        warn "无效选择。"
+        sleep 1
+        ;;
+    esac
+  done
+}
+
+menu_fix_sniffing() {
+  print_header
+
+  warn "将为常见入站开启 sniffing：http、tls、quic，并启用 routeOnly。"
+  read -rp "确认执行？[y/N]: " yn
+
+  case "$yn" in
+    y|Y|yes|YES) ;;
+    *) return ;;
+  esac
+
+  backup_config
+  tmp="$(mktemp)"
+  ensure_sniffing_jq > "$tmp"
+  commit_config "$tmp"
+
+  ok "Sniffing 已修复。"
+  pause
+}
+
+menu_test_restart() {
+  print_header
+
+  echo "1. 测试配置"
+  echo "2. 重启 Xray/x-ui"
+  echo "3. 测试并重启"
+  echo "4. 查看最近日志"
+  echo "0. 返回"
+  echo
+
+  read -rp "请选择：" ch
+
+  case "$ch" in
+    1)
+      xray_test
+      pause
+      ;;
+
+    2)
+      restart_service
+      pause
+      ;;
+
+    3)
+      xray_test && restart_service
+      pause
+      ;;
+
+    4)
+      show_logs
+      pause
+      ;;
+
+    0)
+      return
+      ;;
+
+    *)
+      warn "无效选择。"
+      sleep 1
+      ;;
+  esac
+}
+
+show_logs() {
+  local svc
+  svc="$(detect_service || true)"
+  if [ -n "$svc" ]; then
+    journalctl -u "$svc" -n 120 --no-pager
+  else
+    warn "没有找到 xray.service 或 x-ui.service。"
+  fi
+}
+
+main_menu() {
+  while true; do
+    print_header
+
+    echo "1. 查看当前状态"
+    echo "2. 选择已有出站作为 AI 出口"
+    echo "3. 添加 / 更新 Shadowsocks AI 出口"
+    echo "4. 添加 / 更新 VLESS Reality AI 出口"
+    echo "5. 导入完整 outbound JSON 作为 AI 出口"
+    echo "6. 管理 AI 域名规则"
+    echo "7. 关闭 AI 分流规则，不删除出站"
+    echo "8. 删除指定出站及相关路由"
+    echo "9. 修复入站 Sniffing"
+    echo "10. 测试 / 重启 / 日志"
+    echo "0. 退出"
+    echo
+
+    read -rp "请选择：" choice
+
+    case "$choice" in
+      1) show_status true ;;
+      2) menu_select_existing_outbound ;;
+      3) menu_add_ss ;;
+      4) menu_add_vless_reality ;;
+      5) menu_import_outbound_json ;;
+      6) menu_custom_domains ;;
+      7) menu_disable_ai ;;
+      8) menu_delete_outbound ;;
+      9) menu_fix_sniffing ;;
+      10) menu_test_restart ;;
+      0) exit 0 ;;
+      *) warn "无效选择。"; sleep 1 ;;
+    esac
+  done
+}
+
+cmd_help() {
+  cat <<EOF
+$APP_NAME v$VERSION
+
+用法：
+  ai                  打开交互面板
+  ai status           查看状态
+  ai set <tag>        使用已有出站作为 AI 出口
+  ai off              关闭 AI 分流规则，不删除出站
+  ai delete <tag>     删除指定出站及相关路由
+  ai test             测试配置
+  ai restart          重启服务
+  ai logs             查看日志
+  ai help             显示帮助
+
+环境变量：
+  XRAY_CONFIG=/path/config.json ai
+  KEEP_BACKUPS=20 ai
+EOF
+}
+
+run_cmd() {
+  local cmd="${1:-menu}"
+
+  case "$cmd" in
+    menu)
+      main_menu
+      ;;
+
+    status)
+      show_status false
+      ;;
+
+    set)
+      local tag="${2:-}"
+
+      if [ -z "$tag" ]; then
+        err "缺少 tag。例：ai set AI-US"
+        exit 1
+      fi
+
+      if ! is_outbound_tag_exists "$tag"; then
+        err "不存在出站：$tag"
+        exit 1
+      fi
+
+      backup_config
+      tmp="$(apply_ai_rule_to_tag "$tag")"
+      commit_config "$tmp"
+      ok "已设置 AI 出口：$tag"
+      ;;
+
+    off)
+      backup_config
+      disable_ai_rules
+      ok "已关闭 AI 分流。"
+      ;;
+
+    delete)
+      local tag="${2:-}"
+
+      if [ -z "$tag" ]; then
+        err "缺少 tag。例：ai delete AI-US"
+        exit 1
+      fi
+
+      if [ "$tag" = "$(first_outbound_tag)" ]; then
+        err "拒绝删除第一个默认出站：$tag"
+        exit 1
+      fi
+
+      delete_outbound "$tag"
+      ok "已删除出站：$tag"
+      ;;
+
+    test)
+      xray_test
+      ;;
+
+    restart)
+      restart_service
+      ;;
+
+    logs)
+      show_logs
+      ;;
+
+    help|-h|--help)
+      cmd_help
+      ;;
+
+    *)
+      cmd_help
+      exit 1
+      ;;
+  esac
+}
+
+case "${1:-menu}" in
+  help|-h|--help)
+    cmd_help
+    exit 0
+    ;;
+esac
+
+need_root
+need_config
+need_jq
+run_cmd "${1:-menu}" "${2:-}"

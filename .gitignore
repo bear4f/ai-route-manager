@@ -1,0 +1,7 @@
+*.bak
+*.bak.*
+*.log
+config.json
+node.json
+.DS_Store
+Thumbs.db
